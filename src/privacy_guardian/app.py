@@ -91,6 +91,8 @@ from privacy_guardian.persistence import atomic_write_bytes, atomic_write_text
 from privacy_guardian.privacy_engine import PrivacyEngine
 from privacy_guardian.reversible import (
     MAP_EXTENSION,
+    MAX_MAP_PASSPHRASE_LENGTH,
+    MIN_MAP_PASSPHRASE_LENGTH,
     PLACEHOLDER_PATTERN,
     ReversibleAnonymizer,
     ReversibleMapEntry,
@@ -3110,7 +3112,15 @@ class MainWindow(QMainWindow):
                 refresh_validation()
                 return
 
-            restored = restore_text(source_text, mapping)
+            try:
+                restored = restore_text(source_text, mapping)
+            except ReversibleMapError as exc:
+                message = str(exc)
+                self._set_styled_object_name(validation_label, "RestoreValidationError")
+                validation_label.setText(message)
+                validation_label.setAccessibleDescription(message)
+                self.statusBar().showMessage(message, 8000)
+                return
             self._restore_mapping = mapping
             self._reversible_map_path = Path(path) if path else self._reversible_map_path
             self.anonymized_document = None
@@ -4674,7 +4684,9 @@ class MainWindow(QMainWindow):
         password_edit = QLineEdit()
         password_edit.setObjectName("PassphraseEdit")
         password_edit.setEchoMode(QLineEdit.Password)
-        password_edit.setPlaceholderText("Inserisci la password")
+        password_edit.setPlaceholderText(
+            f"Almeno {MIN_MAP_PASSPHRASE_LENGTH} caratteri" if confirm else "Inserisci la password"
+        )
         password_edit.setAccessibleName("Password del File di ripristino")
         password_label.setBuddy(password_edit)
 
@@ -4712,6 +4724,18 @@ class MainWindow(QMainWindow):
             if not password.strip():
                 show_validation_error(
                     "Inserisci una password per proteggere il File di ripristino.",
+                    password_edit,
+                )
+                return
+            if confirm and len(password.strip()) < MIN_MAP_PASSPHRASE_LENGTH:
+                show_validation_error(
+                    f"Scegli una password di almeno {MIN_MAP_PASSPHRASE_LENGTH} caratteri.",
+                    password_edit,
+                )
+                return
+            if confirm and len(password.strip()) > MAX_MAP_PASSPHRASE_LENGTH:
+                show_validation_error(
+                    "La password è troppo lunga.",
                     password_edit,
                 )
                 return

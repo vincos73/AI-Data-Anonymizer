@@ -2319,7 +2319,7 @@ class DocumentAnonymizationTest(unittest.TestCase):
         self.assertNotIn("ED 9901", output_text)
         self.assertNotIn("12345/2024", output_text)
 
-    def test_docx_anonymization_preserves_structure_and_static_package_parts(self) -> None:
+    def test_docx_with_media_is_rejected_instead_of_copying_uninspected_content(self) -> None:
         docx_path = self.base / "layout.docx"
         doc = Document()
         section = doc.sections[0]
@@ -2349,45 +2349,8 @@ class DocumentAnonymizationTest(unittest.TestCase):
         doc.add_picture(BytesIO(base64.b64decode(_ONE_PIXEL_PNG_BASE64)), width=Inches(0.2))
         doc.save(docx_path)
 
-        before = _zip_entries(docx_path)
-        result = anonymize_loaded_document(load_document(docx_path), self.engine, mode="maximum")
-        out_docx = self.base / result.filename
-        out_docx.write_bytes(result.data)
-        after = _zip_entries(out_docx)
-
-        for entry_name in (
-            "word/styles.xml",
-            "word/settings.xml",
-            "word/theme/theme1.xml",
-            "word/_rels/document.xml.rels",
-            "word/media/image1.png",
-        ):
-            if entry_name in before:
-                self.assertEqual(before[entry_name], after[entry_name], entry_name)
-
-        output_doc = Document(out_docx)
-        output_section = output_doc.sections[0]
-        self.assertEqual(output_section.orientation, WD_ORIENT.LANDSCAPE)
-        self.assertEqual(output_section.top_margin, Inches(0.7))
-        self.assertEqual(output_section.bottom_margin, Inches(0.8))
-        self.assertEqual(output_doc.paragraphs[0].style.name, "Title")
-        self.assertEqual(output_doc.paragraphs[0].alignment, WD_ALIGN_PARAGRAPH.CENTER)
-        self.assertTrue(output_doc.paragraphs[0].runs[0].bold)
-        self.assertEqual(output_doc.paragraphs[1].style.name, "List Bullet")
-        self.assertEqual(output_doc.tables[0].style.name, "Table Grid")
-        self.assertEqual(len(output_doc.inline_shapes), 1)
-
-        output_xml = _docx_xml_text(out_docx)
-        self.assertNotIn("Mario Rossi", output_xml)
-        self.assertNotIn("Maria Bianchi", output_xml)
-        self.assertNotIn("mario@example.com", output_xml)
-        self.assertNotIn("maria@example.com", output_xml)
-        self.assertNotIn("CA12345AA", output_xml)
-        self.assertNotIn("AB123CD", output_xml)
-        self.assertIn("<PERSONA>", output_doc.paragraphs[0].text)
-        self.assertIn("<EMAIL>", output_doc.paragraphs[1].text)
-        self.assertIn("<DOCUMENTO_IDENTITA>", output_doc.tables[0].rows[0].cells[1].text)
-        self.assertIn("<TARGA_VEICOLO>", output_doc.tables[0].rows[1].cells[1].text)
+        with self.assertRaisesRegex(ValueError, "contenuti incorporati non ispezionabili"):
+            anonymize_loaded_document(load_document(docx_path), self.engine, mode="maximum")
 
     def test_docx_anonymization_sanitizes_hidden_ooxml_and_metadata(self) -> None:
         docx_path = self.base / "hidden.docx"

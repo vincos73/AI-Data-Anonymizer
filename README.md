@@ -10,7 +10,7 @@ La web app esiste solo come opzione avanzata per sviluppatori, demo locali o ins
 
 ## Scarica App Desktop
 
-Versione attuale: **v0.6.22**.
+Versione attuale: **v0.6.23**.
 
 | Sistema | Download |
 | --- | --- |
@@ -99,7 +99,7 @@ Seleziona questa modalità per documenti ad alto rischio o quando oscurare il ma
 
 ### Reversibile
 
-La modalità **Reversibile** usa segnaposti numerati e genera un **File di ripristino** locale cifrato con password. Il file è la mappa che collega ogni segnaposto al dato originale.
+La modalità **Reversibile** usa segnaposti numerati e genera un **File di ripristino** locale cifrato con password. Per le nuove mappe la password deve avere almeno 12 caratteri; le mappe legacy con password più brevi restano leggibili. Il file è la mappa che collega ogni segnaposto al dato originale.
 
 Esempio:
 
@@ -174,11 +174,11 @@ Nel benchmark sintetico della `v0.6.3`, il modello small e il large riconoscono 
 | Formato | Supporto |
 | --- | --- |
 | `.txt`, `.md`, `.csv` | Legge e salva file di testo anonimizzati |
-| `.docx` | Legge e salva documenti Word mantenendo struttura, stili, tabelle e immagini quando possibile |
+| `.docx` | Legge e salva documenti Word mantenendo struttura, stili e tabelle; blocca l'export se trova immagini o contenuti incorporati che non può ispezionare in sicurezza |
 | `.pdf` | Può salvare un PDF rasterizzato con oscuramenti permanenti oppure convertirlo in testo ricomponendo righe e sillabazioni per migliorare l'analisi e l'uso con un LLM; gestisce anche pagine miste testo/immagini usando OCR locale Tesseract quando disponibile |
 | `.doc` | Supportato solo su macOS, convertito in `.docx` prima dell'anonimizzazione |
 
-I PDF scansionati o composti solo da immagini richiedono OCR. OMISSIS può usare **Tesseract OCR locale** quando è installato sul computer; non chiama servizi OCR esterni. Se Tesseract non è disponibile o non trova testo affidabile, l'app blocca il PDF, così l'utente non scambia un file non letto per un documento già sicuro. Il PDF anonimizzato viene ricostruito come immagini di pagina redatte: questo evita di lasciare il testo originale sotto gli oscuramenti, ma il testo del PDF finale non sarà copiabile o ricercabile.
+I PDF scansionati o composti solo da immagini richiedono OCR. OMISSIS può usare **Tesseract OCR locale** quando è installato sul computer; non chiama servizi OCR esterni. Anche annotazioni, moduli, immagini e contenuti vettoriali non coperti da coordinate testuali affidabili richiedono OCR locale. Se Tesseract non è disponibile o non trova testo affidabile, l'app blocca il PDF, così l'utente non scambia un file non letto per un documento già sicuro. Il PDF anonimizzato viene ricostruito come immagini di pagina redatte: questo evita di lasciare il testo originale sotto gli oscuramenti, ma il testo del PDF finale non sarà copiabile o ricercabile. Poiché l'OCR può sbagliare, verifica sempre visivamente ogni pagina prima di condividerla.
 
 ## Privacy
 
@@ -192,7 +192,7 @@ La modalità Reversibile crea un File di ripristino locale cifrato con password.
 
 La web app non è necessaria per l'uso normale. Se la avvii in locale su `127.0.0.1`, resta sul tuo computer come un'interfaccia browser. Se invece la pubblichi su un server, il testo inviato alla web app arriva a quel server: per documenti sensibili usala solo su infrastruttura sotto il tuo controllo e con HTTPS.
 
-Per i file `.docx`, l'app anonimizza il testo visibile e pulisce contenuti nascosti comuni come metadati, commenti, caselle di testo, note a piè di pagina, note di chiusura e alcune revisioni.
+Per i file `.docx`, l'app anonimizza il testo visibile e pulisce contenuti nascosti comuni come metadati, commenti, caselle di testo, note a piè di pagina, note di chiusura e alcune revisioni. Rimuove inoltre custom XML e thumbnail. Se il pacchetto contiene immagini, allegati, relazioni esterne, parti non riconosciute o oggetti incorporati non ispezionabili, la copia protetta viene bloccata: rimuovili oppure converti il documento in PDF e riprova.
 
 ## Limiti Importanti
 
@@ -230,8 +230,12 @@ Con Docker:
 
 ```bash
 docker build -t ai-data-anonymizer .
-docker run --rm -p 8080:8080 ai-data-anonymizer
+docker run --rm -p 127.0.0.1:8080:8080 ai-data-anonymizer
 ```
+
+Il binding a `127.0.0.1` rende il servizio raggiungibile solo dal computer host ed è il default consigliato. Non sostituirlo con `-p 8080:8080` su una macchina condivisa o pubblica: per l'accesso di rete metti OMISSIS dietro un reverse proxy HTTPS con autenticazione. Il server accetta per default solo gli host `localhost`, `127.0.0.1` e `::1`; in un deploy di rete configura `OMISSIS_WEB_ALLOWED_HOSTS` con i nomi host esatti separati da virgola. Il proxy deve conservare `Host` e il protocollo originale, perché la web app verifica l'origine dei POST provenienti dai browser. Configura inoltre `FORWARDED_ALLOW_IPS` con il solo indirizzo del proxy fidato, così Uvicorn accetta da quel proxy le informazioni sul protocollo HTTPS.
+
+Le richieste API di client non-browser restano supportate senza intestazioni speciali. La UI aggiunge invece un'intestazione dedicata e il server rifiuta i POST browser cross-site. Questo controllo riduce gli abusi via browser, ma non sostituisce l'autenticazione quando il servizio è esposto in rete.
 
 Per deploy non dimostrativi:
 
@@ -240,6 +244,7 @@ Per deploy non dimostrativi:
 - disabilita log dei body HTTP nei proxy;
 - evita analytics, session replay o script terzi nelle pagine che trattano documenti;
 - usa limiti di upload conservativi;
+- limita concorrenza e tempo massimo delle richieste nel reverse proxy;
 - pubblica termini privacy chiari.
 
 ## Sviluppo

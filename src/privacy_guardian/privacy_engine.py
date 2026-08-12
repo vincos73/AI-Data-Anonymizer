@@ -24,6 +24,15 @@ class PrivacyEngine:
             findings = self._recognizer.dedupe(findings + self._ner.analyze(text))
         return self._recognizer.propagate_person_coreferences(text, findings)
 
+    def analyze_rules_only(
+        self,
+        text: str,
+        mode: AnonymizationMode | str = "standard",
+    ) -> list[Finding]:
+        """Analyze structured machine fields without invoking the statistical NER model."""
+        findings = self._recognizer.analyze(text, validate_anonymization_mode(mode))
+        return self._recognizer.propagate_person_coreferences(text, findings)
+
     def anonymize(
         self,
         text: str,
