@@ -2,11 +2,17 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import logging
 from importlib import resources
+import os
 from pathlib import Path
 import tempfile
+import threading
+from urllib.parse import urlsplit
 
+import anyio
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
@@ -30,6 +36,17 @@ MAX_TEXT_LENGTH = 100_000
 MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_MAP_BYTES = 2 * 1024 * 1024
 MAX_REQUEST_BYTES = MAX_FILE_BYTES + 512 * 1024
+MAX_WEB_OUTPUT_BYTES = 32 * 1024 * 1024
+MAX_CONCURRENT_PROCESSING = 1
+WEB_REQUEST_HEADER = "X-OMISSIS-Request"
+WEB_REQUEST_VALUE = "web-ui"
+DEFAULT_ALLOWED_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+CONFIGURED_ALLOWED_HOSTS = frozenset(
+    host.strip().lower().rstrip(".")
+    for host in os.environ.get("OMISSIS_WEB_ALLOWED_HOSTS", "").split(",")
+    if host.strip()
+)
+ALLOWED_HOSTS = DEFAULT_ALLOWED_HOSTS | CONFIGURED_ALLOWED_HOSTS
 WEB_SUPPORTED_MODES = tuple(mode for mode in ANONYMIZATION_MODES if mode != "reversible")
 REVERSIBLE_DOCUMENT_EXTENSIONS = {".txt", ".docx"}
 DOCUMENT_MEDIA_TYPES = {
@@ -50,6 +67,8 @@ app = FastAPI(
     redoc_url=None,
 )
 engine = PrivacyEngine()
+_processing_lock = threading.Lock()
+_processing_active = 0
 static_dir = resources.files("privacy_guardian").joinpath("web_static")
 app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
@@ -75,25 +94,36 @@ def serialize_finding(finding: Finding, text: str) -> dict[str, object]:
 
 @app.middleware("http")
 async def privacy_headers(request: Request, call_next):
+    if not _request_host_allowed(request):
+        return _guardrail_response(400, "Host della richiesta non consentito.")
+
     if request.url.path.startswith("/api/") and request.method == "POST":
+        guardrail_error = _browser_request_guardrail_error(request)
+        if guardrail_error:
+            return _guardrail_response(403, guardrail_error)
+
         content_length = request.headers.get("content-length")
         if content_length is None:
             # Chunked bodies would bypass the size check below.
-            return JSONResponse(
-                status_code=411,
-                content={"detail": "Richiesta senza Content-Length non supportata."},
-            )
+            return _guardrail_response(411, "Richiesta senza Content-Length non supportata.")
         try:
             request_bytes = int(content_length)
         except ValueError:
-            request_bytes = 0
+            return _guardrail_response(400, "Content-Length non valido.")
+        if request_bytes < 0:
+            return _guardrail_response(400, "Content-Length non valido.")
         if request_bytes > MAX_REQUEST_BYTES:
-            return JSONResponse(
-                status_code=413,
-                content={"detail": f"Richiesta troppo grande. Limite massimo: {_format_bytes(MAX_FILE_BYTES)}."},
+            return _guardrail_response(
+                413,
+                f"Richiesta troppo grande. Limite massimo: {_format_bytes(MAX_FILE_BYTES)}.",
             )
 
     response = await call_next(request)
+    _apply_privacy_headers(response)
+    return response
+
+
+def _apply_privacy_headers(response) -> None:
     response.headers["Cache-Control"] = "no-store, max-age=0"
     response.headers["Pragma"] = "no-cache"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -104,12 +134,99 @@ async def privacy_headers(request: Request, call_next):
         "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
     )
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+
+
+def _guardrail_response(status_code: int, detail: str) -> JSONResponse:
+    response = JSONResponse(status_code=status_code, content={"detail": detail})
+    _apply_privacy_headers(response)
     return response
+
+
+def _browser_request_guardrail_error(request: Request) -> str | None:
+    origin = request.headers.get("origin")
+    fetch_site_header = request.headers.get("sec-fetch-site")
+    fetch_site = fetch_site_header.strip().lower() if fetch_site_header else None
+    browser_signaled = origin is not None or fetch_site is not None
+
+    if fetch_site == "cross-site":
+        return "Richiesta browser da un'origine esterna rifiutata."
+    if fetch_site not in {None, "none", "same-origin", "same-site"}:
+        return "Metadati di origine della richiesta non validi."
+    if origin is not None and not _same_origin(origin, request):
+        return "Richiesta browser da un'origine esterna rifiutata."
+    if browser_signaled and request.headers.get(WEB_REQUEST_HEADER) != WEB_REQUEST_VALUE:
+        return "Richiesta browser priva dell'intestazione OMISSIS richiesta."
+    return None
+
+
+def _request_host_allowed(request: Request) -> bool:
+    host_value = request.headers.get("host")
+    if host_value is None:
+        # ASGI test harnesses and HTTP/1.0 clients may omit Host. Browsers do not.
+        return True
+    host_header = host_value.strip()
+    try:
+        supplied = urlsplit(f"//{host_header}")
+        supplied.port
+    except ValueError:
+        return False
+
+    if supplied.username or supplied.password or supplied.path or supplied.query or supplied.fragment:
+        return False
+    hostname = (supplied.hostname or "").lower().rstrip(".")
+    return hostname in ALLOWED_HOSTS
+
+
+def _same_origin(origin: str, request: Request) -> bool:
+    try:
+        supplied = urlsplit(origin)
+        supplied_port = supplied.port or _default_port(supplied.scheme)
+        request_port = request.url.port or _default_port(request.url.scheme)
+    except ValueError:
+        return False
+
+    if supplied.scheme not in {"http", "https"}:
+        return False
+    if supplied.username or supplied.password or supplied.path not in {"", "/"}:
+        return False
+    if supplied.query or supplied.fragment or not supplied.hostname:
+        return False
+    return (
+        supplied.scheme.lower(),
+        supplied.hostname.lower(),
+        supplied_port,
+    ) == (
+        request.url.scheme.lower(),
+        (request.url.hostname or "").lower(),
+        request_port,
+    )
+
+
+def _default_port(scheme: str) -> int | None:
+    return {"http": 80, "https": 443}.get(scheme.lower())
+
+
+@asynccontextmanager
+async def _processing_slot() -> AsyncIterator[None]:
+    global _processing_active
+    with _processing_lock:
+        if _processing_active >= MAX_CONCURRENT_PROCESSING:
+            raise HTTPException(
+                status_code=429,
+                detail="Troppe elaborazioni in corso. Riprova tra poco.",
+                headers={"Retry-After": "1"},
+            )
+        _processing_active += 1
+    try:
+        yield
+    finally:
+        with _processing_lock:
+            _processing_active -= 1
 
 
 @app.exception_handler(Exception)
 async def generic_error_handler(request: Request, exc: Exception):
-    return JSONResponse(status_code=500, content={"detail": "Errore durante l'elaborazione."})
+    return _guardrail_response(500, "Errore durante l'elaborazione.")
 
 
 @app.get("/")
@@ -138,7 +255,8 @@ async def analyze(payload: TextPayload):
     _validate_text_length(payload.text)
     if not payload.text.strip():
         return {"findings": [], "report": report_payload([], payload.mode), "engine_status": engine.status}
-    findings = engine.analyze(payload.text, payload.mode)
+    async with _processing_slot():
+        findings = await anyio.to_thread.run_sync(engine.analyze, payload.text, payload.mode)
     return {
         "findings": [serialize_finding(finding, payload.text) for finding in findings],
         "report": report_payload(findings, payload.mode),
@@ -161,19 +279,24 @@ async def anonymize(payload: TextPayload):
         if payload.mode == "reversible":
             response.update(_mapping_payload((), passphrase, "testo_anonimizzato"))
         return response
-    findings = engine.analyze(payload.text, payload.mode)
-    response = {
-        "text": "",
-        "findings": [serialize_finding(finding, payload.text) for finding in findings],
-        "report": report_payload(findings, payload.mode),
-        "engine_status": engine.status,
-    }
-    if payload.mode == "reversible":
-        reversible_result = engine.anonymize_reversible(payload.text, findings)
-        response["text"] = reversible_result.text
-        response.update(_mapping_payload(reversible_result.mapping, passphrase, "testo_anonimizzato"))
-    else:
-        response["text"] = engine.anonymize(payload.text, findings, payload.mode)
+    async with _processing_slot():
+        findings = await anyio.to_thread.run_sync(engine.analyze, payload.text, payload.mode)
+        response = {
+            "text": "",
+            "findings": [serialize_finding(finding, payload.text) for finding in findings],
+            "report": report_payload(findings, payload.mode),
+            "engine_status": engine.status,
+        }
+        if payload.mode == "reversible":
+            reversible_result = await anyio.to_thread.run_sync(
+                engine.anonymize_reversible, payload.text, findings
+            )
+            response["text"] = reversible_result.text
+            response.update(_mapping_payload(reversible_result.mapping, passphrase, "testo_anonimizzato"))
+        else:
+            response["text"] = await anyio.to_thread.run_sync(
+                engine.anonymize, payload.text, findings, payload.mode
+            )
     return response
 
 
@@ -200,13 +323,22 @@ async def anonymize_document(
         input_path = Path(tmpdir) / filename
         input_path.write_bytes(content)
         try:
-            loaded = load_document(input_path)
-            _validate_text_length(loaded.text)
-            result = anonymize_loaded_document(loaded, engine, mode)
+            async with _processing_slot():
+                loaded = await anyio.to_thread.run_sync(load_document, input_path)
+                _validate_text_length(loaded.text)
+                result = await anyio.to_thread.run_sync(
+                    anonymize_loaded_document, loaded, engine, mode
+                )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if len(result.data) > MAX_WEB_OUTPUT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Il documento protetto supera il limite web di {_format_bytes(MAX_WEB_OUTPUT_BYTES)}.",
+        )
 
     response = {
         "filename": result.filename,
@@ -242,9 +374,10 @@ async def analyze_document(
         input_path = Path(tmpdir) / filename
         input_path.write_bytes(content)
         try:
-            loaded = load_document(input_path)
-            _validate_text_length(loaded.text)
-            findings = engine.analyze(loaded.text, mode)
+            async with _processing_slot():
+                loaded = await anyio.to_thread.run_sync(load_document, input_path)
+                _validate_text_length(loaded.text)
+                findings = await anyio.to_thread.run_sync(engine.analyze, loaded.text, mode)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:

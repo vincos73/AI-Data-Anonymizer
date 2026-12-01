@@ -4,6 +4,9 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_DIR"
 export PYINSTALLER_CONFIG_DIR="${PYINSTALLER_CONFIG_DIR:-$PROJECT_DIR/.pyinstaller-cache}"
+export PIP_DISABLE_PIP_VERSION_CHECK=1
+BUILD_VENV="$PROJECT_DIR/.build-venv"
+BUILD_LOCK="$PROJECT_DIR/requirements-build.lock"
 
 PYTHON_BIN=""
 for candidate in python3.12 python3.13 python3.11 python3.10 python3; do
@@ -20,53 +23,32 @@ PY
 done
 
 if [ -z "$PYTHON_BIN" ]; then
-  if [ -x "$HOME/.local/bin/uv" ]; then
-    "$HOME/.local/bin/uv" python install 3.12
-    PYTHON_BIN="$("$HOME/.local/bin/uv" python find 3.12)"
-  elif command -v uv >/dev/null 2>&1; then
-    uv python install 3.12
-    PYTHON_BIN="$(uv python find 3.12)"
-  else
-    cat <<'MSG'
-Serve Python 3.10, 3.11, 3.12 o 3.13 per la build (PySide6 e PyInstaller non supportano ancora versioni più recenti come 3.14), ma non è stato trovato nessun interprete compatibile e uv non è installato.
+  cat <<'MSG'
+Serve Python 3.10, 3.11, 3.12 o 3.13 per la build (PySide6 e PyInstaller non supportano ancora versioni più recenti come 3.14), ma non è stato trovato nessun interprete compatibile.
 
 Per risolvere:
 
-  1. Installa uv (non tocca il Python di sistema):
-     curl -LsSf https://astral.sh/uv/install.sh | sh
-
-  2. Riapri il terminale (o esegui: source "$HOME/.local/bin/env")
-     in modo che il comando "uv" sia disponibile nel PATH.
-
-  3. Rilancia questo script:
+  1. Installa Python 3.12 da una fonte verificata.
+  2. Rilancia questo script:
      ./scripts/build_macos_app.sh
 
-     Lo script userà automaticamente uv per installare Python 3.12 in locale
-     e creare l'ambiente virtuale della build, senza modificare o sostituire
-     il Python già presente sul sistema.
+Lo script non scarica interpreti o dipendenze non fissate: usa esclusivamente
+requirements-build.lock e verifica gli hash prima della build.
 MSG
-    exit 1
-  fi
+  exit 1
 fi
 
-if [ ! -d ".venv" ]; then
-  "$PYTHON_BIN" -m venv .venv
-elif ! .venv/bin/python - <<'PY' >/dev/null 2>&1
-import sys
-raise SystemExit(0 if (3, 10) <= sys.version_info[:2] < (3, 14) else 1)
-PY
-then
-  echo "Ricreo .venv per usare una versione Python supportata."
-  rm -rf .venv
-  "$PYTHON_BIN" -m venv .venv
+if [ ! -f "$BUILD_LOCK" ]; then
+  echo "Lock di build mancante: $BUILD_LOCK"
+  exit 1
 fi
 
-source .venv/bin/activate
-python -m pip install --upgrade pip setuptools wheel
-python -m pip install --no-build-isolation -e ".[build,ner]"
-if ! python -c "import it_core_news_sm" >/dev/null 2>&1; then
-  python -m spacy download it_core_news_sm
-fi
+rm -rf "$BUILD_VENV"
+"$PYTHON_BIN" -m venv "$BUILD_VENV"
+source "$BUILD_VENV/bin/activate"
+python -m pip install --require-hashes --only-binary=:all: -r "$BUILD_LOCK"
+python -m pip install --no-index --no-deps --no-build-isolation -e .
+python -m pip check
 APP_VERSION="$(python - <<'PY'
 from privacy_guardian import __version__
 print(__version__)

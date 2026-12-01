@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 import re
 
 from privacy_guardian.first_names import is_italian_first_name
@@ -45,6 +46,14 @@ IBAN_LENGTHS = {
     "RO": 24, "RS": 22, "SA": 24, "SE": 24, "SI": 19, "SK": 24, "SM": 27, "TN": 24,
     "TR": 26, "UA": 29, "VA": 22, "VG": 24, "XK": 20,
 }
+
+
+class _CandidateTrieNode:
+    __slots__ = ("children", "terminal")
+
+    def __init__(self) -> None:
+        self.children: dict[str, _CandidateTrieNode] = {}
+        self.terminal = False
 
 
 class ItalianPrivacyRecognizer:
@@ -781,9 +790,7 @@ class ItalianPrivacyRecognizer:
         if not person_findings:
             return findings
 
-        existing_spans = [(finding.start, finding.end) for finding in findings]
-        new_findings: list[Finding] = []
-        seen_candidates: set[str] = set()
+        candidates: set[str] = set()
 
         for finding in person_findings:
             name = text[finding.start : finding.end].strip()
@@ -791,7 +798,7 @@ class ItalianPrivacyRecognizer:
             if len(words) < 2:
                 continue
 
-            candidates = {name}
+            candidates.add(name)
             if finding.source == "surname_first_rule":
                 surname_words = []
                 for word in words:
@@ -805,25 +812,78 @@ class ItalianPrivacyRecognizer:
             if len(surname) >= 3 and surname[:1].isupper() and self._is_propagatable_surname(surname):
                 candidates.add(surname)
 
-            for candidate in candidates - seen_candidates:
-                seen_candidates.add(candidate)
-                for match in re.finditer(rf"\b{re.escape(candidate)}\b", text):
-                    if self._overlaps_any(match.start(), match.end(), existing_spans):
-                        continue
-                    new_findings.append(
-                        Finding("PERSON", match.start(), match.end(), self.COREFERENCE_SCORE, source="coreference")
-                    )
+        if not candidates:
+            return findings
+
+        existing_spans = sorted((finding.start, finding.end) for finding in findings)
+        existing_index = 0
+        new_findings: list[Finding] = []
+        for start, end in self._coreference_occurrences(text, candidates):
+            # Le occorrenze sono ordinate per start: ogni span già superato non può
+            # tornare a sovrapporsi, quindi il cursore avanza al massimo una volta.
+            while existing_index < len(existing_spans) and existing_spans[existing_index][1] <= start:
+                existing_index += 1
+            if existing_index < len(existing_spans):
+                span_start, span_end = existing_spans[existing_index]
+                if start < span_end and span_start < end:
+                    continue
+            new_findings.append(
+                Finding("PERSON", start, end, self.COREFERENCE_SCORE, source="coreference")
+            )
 
         return self.dedupe(findings + new_findings) if new_findings else findings
+
+    def _coreference_occurrences(
+        self,
+        text: str,
+        candidates: set[str],
+    ) -> Iterator[tuple[int, int]]:
+        """Trova tutti i candidati esatti con una sola scansione del testo."""
+        root = _CandidateTrieNode()
+        for candidate in candidates:
+            if (
+                not candidate
+                or not self._is_word_character(candidate[0])
+                or not self._is_word_character(candidate[-1])
+            ):
+                continue
+            node = root
+            for character in candidate:
+                child = node.children.get(character)
+                if child is None:
+                    child = _CandidateTrieNode()
+                    node.children[character] = child
+                node = child
+            node.terminal = True
+
+        for start, character in enumerate(text):
+            if not self._is_word_character(character):
+                continue
+            if start > 0 and self._is_word_character(text[start - 1]):
+                continue
+            node = root.children.get(character)
+            if node is None:
+                continue
+            end = start + 1
+            if node.terminal and (end == len(text) or not self._is_word_character(text[end])):
+                yield start, end
+            while end < len(text):
+                node = node.children.get(text[end])
+                if node is None:
+                    break
+                end += 1
+                if node.terminal and (end == len(text) or not self._is_word_character(text[end])):
+                    yield start, end
+
+    @staticmethod
+    def _is_word_character(character: str) -> bool:
+        return character == "_" or character.isalnum()
 
     def _is_propagatable_surname(self, surname: str) -> bool:
         if surname in self.PERSON_STOPWORDS:
             return False
         normalized = re.sub(r"[.'’]", "", surname).lower()
         return normalized not in self.KEYWORD_VOCABULARY
-
-    def _overlaps_any(self, start: int, end: int, spans: list[tuple[int, int]]) -> bool:
-        return any(start < span_end and span_start < end for span_start, span_end in spans)
 
     def dedupe(self, findings: list[Finding]) -> list[Finding]:
         priority = {
@@ -860,10 +920,17 @@ class ItalianPrivacyRecognizer:
         kept: list[Finding] = []
 
         for finding in ordered:
-            if not any(finding.start < existing.end and existing.start < finding.end for existing in kept):
-                kept.append(finding)
+            # ordered e kept sono ordinati per start; poiché kept non contiene
+            # sovrapposizioni, solo l'ultimo intervallo può intersecare il corrente.
+            if (
+                kept
+                and finding.start < kept[-1].end
+                and kept[-1].start < finding.end
+            ):
+                continue
+            kept.append(finding)
 
-        return sorted(kept, key=lambda item: item.start)
+        return kept
 
     def _looks_like_organization(self, value: str) -> bool:
         normalized = re.sub(r"\s+", " ", value.strip()).lower()

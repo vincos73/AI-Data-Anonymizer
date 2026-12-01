@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import os
+import re
 
 from privacy_guardian.italian_locations import (
     contains_address_marker,
     is_legal_ner_false_positive,
     should_accept_ner_location,
 )
+from privacy_guardian.italian_privacy_engine import ItalianPrivacyRecognizer
 from privacy_guardian.models import Finding
 
 
@@ -14,6 +16,11 @@ NER_MODELS = ("it_core_news_lg", "it_core_news_md", "it_core_news_sm")
 NER_ENV_FLAG = "OMISSIS_NER"
 NER_SCORE = 0.7
 NER_LOCATION_SCORE = 0.78
+_FOLLOWING_FIELD = re.compile(
+    r"[\r\n]+[ \t]*(?:e-?mail|pec|telefono|cellulare|codice fiscale)\Z",
+    re.IGNORECASE,
+)
+_FIELD_COLON = re.compile(r"[ \t]*:")
 
 
 class NerPersonRecognizer:
@@ -27,19 +34,26 @@ class NerPersonRecognizer:
         self._nlp = nlp
 
     @classmethod
-    def create_if_available(cls) -> NerPersonRecognizer | None:
+    def create_if_available(cls, model_name: str | None = None) -> NerPersonRecognizer | None:
         if os.environ.get(NER_ENV_FLAG, "").strip().lower() in {"0", "false", "off", "no"}:
+            if model_name is not None:
+                raise RuntimeError(f"Il modello {model_name} è richiesto ma OMISSIS_NER disabilita il NER.")
             return None
         try:
             import spacy
-        except ImportError:
+        except ImportError as error:
+            if model_name is not None:
+                raise RuntimeError(f"Il modello {model_name} richiede spaCy installato in locale.") from error
             return None
 
-        for model_name in NER_MODELS:
+        candidates = (model_name,) if model_name is not None else NER_MODELS
+        for name in candidates:
             try:
-                return cls(spacy.load(model_name))
+                return cls(spacy.load(name))
             except OSError:
                 continue
+        if model_name is not None:
+            raise RuntimeError(f"Il modello NER locale richiesto non è disponibile: {model_name}.")
         return None
 
     def analyze(self, text: str) -> list[Finding]:
@@ -50,6 +64,17 @@ class NerPersonRecognizer:
             start = entity.start_char + leading_space
             end = entity.start_char + len(entity.text.rstrip())
             if entity.label_ == "PER":
+                # In forms the model can attach the label of the next field ("\nEmail:").
+                # Preserve genuinely wrapped names when there is no field delimiter.
+                if _FIELD_COLON.match(text, end):
+                    field = _FOLLOWING_FIELD.search(value)
+                    if field:
+                        value = value[:field.start()].rstrip()
+                        end = start + len(value)
+                words = value.split(maxsplit=1)
+                if len(words) == 2 and words[0].capitalize() in ItalianPrivacyRecognizer.PERSON_STOPWORDS:
+                    value = words[1]
+                    start = end - len(value)
                 if self._looks_like_full_name(value):
                     findings.append(Finding("PERSON", start, end, NER_SCORE, source="ner_local"))
                 continue

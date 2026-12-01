@@ -71,14 +71,16 @@ Per ricostruire una risposta generata dall'IA, OMISSIS ha bisogno della corrispo
 Il File di ripristino:
 
 - resta sul tuo dispositivo;
-- viene cifrata con una password scelta da te;
-- non viene scritta nel registro attività;
-- non viene inviata a server o API esterne;
+- viene cifrato con una password scelta da te, di almeno 12 caratteri per le nuove mappe;
+- non viene scritto nel registro attività;
+- non viene inviato a server o API esterne;
 - contiene dati reali e quindi va trattata come un file sensibile.
 
 Il file viene sostituito solo dopo che i nuovi dati cifrati sono stati scritti completamente; sui sistemi compatibili viene creato con permessi riservati all'utente.
 
 Se perdi la password o elimini il File di ripristino, OMISSIS non può ricostruire automaticamente i valori reali.
+
+Le mappe create con versioni precedenti e password più brevi restano leggibili per compatibilità; quando ne crei una nuova, usa una password lunga e unica.
 
 ## Web app
 
@@ -95,6 +97,8 @@ Se la pubblichi su un server, i documenti inviati alla web app arrivano a quel s
 - limiti di upload conservativi;
 - backup e retention coerenti con le tue policy.
 
+Il quickstart Docker va pubblicato solo su loopback (`-p 127.0.0.1:8080:8080`). L'accesso di rete richiede inoltre un reverse proxy HTTPS autenticato e la configurazione esplicita di `OMISSIS_WEB_ALLOWED_HOSTS`.
+
 ## DOCX
 
 Per i file `.docx`, OMISSIS anonimizza il testo visibile e prova a pulire contenuti nascosti comuni:
@@ -107,7 +111,7 @@ Per i file `.docx`, OMISSIS anonimizza il testo visibile e prova a pulire conten
 - note di chiusura;
 - alcune revisioni e parti XML testuali.
 
-La formattazione viene preservata quando possibile, ma devi sempre controllare il risultato prima di condividerlo.
+La formattazione viene preservata quando possibile. Se il file contiene immagini, allegati o oggetti incorporati che OMISSIS non può ispezionare in sicurezza, l'export protetto viene bloccato: rimuovi quei contenuti oppure converti il documento in PDF. Devi comunque controllare il risultato prima di condividerlo.
 
 ## PDF
 
@@ -129,6 +133,8 @@ I PDF scansionati o composti solo da immagini non contengono testo selezionabile
 Questo OCR resta locale: non vengono chiamati servizi esterni.
 
 Se Tesseract non è disponibile o non trova testo affidabile, OMISSIS blocca il PDF, così non puoi scambiare un file non letto per un documento già sicuro.
+
+Anche annotazioni, moduli, immagini e contenuti vettoriali non coperti da coordinate testuali affidabili richiedono OCR locale; senza OCR l'elaborazione viene bloccata. L'OCR può commettere errori: apri sempre il PDF finale e verifica visivamente ogni pagina prima di condividerla.
 
 Puoi indicare un percorso Tesseract personalizzato con la variabile:
 

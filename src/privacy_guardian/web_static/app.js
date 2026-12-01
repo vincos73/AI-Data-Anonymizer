@@ -316,7 +316,7 @@ function resetSession() {
 async function postJson(path) {
   const response = await fetch(path, {
     method: "POST",
-    headers: {"Content-Type": "application/json"},
+    headers: {"Content-Type": "application/json", "X-OMISSIS-Request": "web-ui"},
     cache: "no-store",
     body: JSON.stringify({text: source.value, mode: modeSelect.value}),
   });
@@ -334,7 +334,12 @@ async function postDocument(path) {
   const formData = new FormData();
   formData.append("mode", modeSelect.value);
   formData.append("file", fileInput.files[0]);
-  const response = await fetch(path, {method: "POST", cache: "no-store", body: formData});
+  const response = await fetch(path, {
+    method: "POST",
+    headers: {"X-OMISSIS-Request": "web-ui"},
+    cache: "no-store",
+    body: formData,
+  });
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
     throw new Error(data.detail || "Documento non elaborato");

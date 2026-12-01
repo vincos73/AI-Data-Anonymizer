@@ -1,8 +1,13 @@
+param([string]$PythonPath = "")
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $ProjectDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $ProjectDir
+$env:PIP_DISABLE_PIP_VERSION_CHECK = "1"
+$BuildVenv = Join-Path $ProjectDir ".build-venv"
+$BuildLock = Join-Path $ProjectDir "requirements-build.lock"
 if (-not $env:PYINSTALLER_CONFIG_DIR) {
     $env:PYINSTALLER_CONFIG_DIR = Join-Path $ProjectDir ".pyinstaller-cache"
 }
@@ -59,7 +64,14 @@ Poi rilancia:
 $PythonCommand = $null
 $PythonArgs = @()
 
-if (Get-Command py -ErrorAction SilentlyContinue) {
+if ($PythonPath) {
+    if (-not (Test-Path -LiteralPath $PythonPath -PathType Leaf) -or
+        -not (Test-CompatiblePython -Command $PythonPath)) {
+        throw "L'interprete Python specificato non è valido o non è compatibile: $PythonPath"
+    }
+    $PythonCommand = $PythonPath
+}
+elseif (Get-Command py -ErrorAction SilentlyContinue) {
     foreach ($minor in @("12", "13", "11", "10")) {
         if (Test-CompatiblePython -Command "py" -Arguments @("-3.$minor")) {
             $PythonCommand = "py"
@@ -79,54 +91,39 @@ if (-not $PythonCommand) {
 }
 
 if (-not $PythonCommand) {
-    $UvCommand = Get-Command uv -ErrorAction SilentlyContinue
-    if ($UvCommand) {
-        uv python install 3.12
-        $PythonCommand = (uv python find 3.12)
-    }
-    else {
-        Write-Host "Serve Python 3.10, 3.11, 3.12 o 3.13 per la build (PySide6 e PyInstaller non supportano ancora versioni piu recenti come 3.14), ma non e stato trovato nessun interprete compatibile e uv non e installato."
-        Write-Host ""
-        Write-Host "Per risolvere:"
-        Write-Host ""
-        Write-Host "  1. Installa uv (non tocca il Python di sistema):"
-        Write-Host "     powershell -ExecutionPolicy Bypass -Command `"irm https://astral.sh/uv/install.ps1 | iex`""
-        Write-Host ""
-        Write-Host "  2. Riapri il terminale PowerShell in modo che il comando uv sia disponibile nel PATH."
-        Write-Host ""
-        Write-Host "  3. Rilancia questo script:"
-        Write-Host "     .\scripts\build_windows_app.ps1"
-        Write-Host ""
-        Write-Host "     Lo script usera automaticamente uv per installare Python 3.12 in locale"
-        Write-Host "     e creare l'ambiente virtuale della build, senza modificare o sostituire"
-        Write-Host "     il Python gia presente sul sistema."
-        exit 1
-    }
+    Write-Host "Serve Python 3.10, 3.11, 3.12 o 3.13 per la build, ma non e stato trovato nessun interprete compatibile."
+    Write-Host "Installa Python 3.12 da una fonte verificata e rilancia:"
+    Write-Host "  .\scripts\build_windows_app.ps1"
+    Write-Host ""
+    Write-Host "Lo script non scarica interpreti o dipendenze non fissate: usa esclusivamente requirements-build.lock e verifica gli hash."
+    exit 1
 }
 
-if (-not (Test-Path ".venv")) {
-    if ($PythonArgs.Count -gt 0) {
-        & $PythonCommand @PythonArgs -m venv .venv
-    }
-    else {
-        & $PythonCommand -m venv .venv
-    }
+if (-not (Test-Path $BuildLock -PathType Leaf)) {
+    throw "Lock di build mancante: $BuildLock"
 }
 
-Invoke-NativeChecked -Command ".\.venv\Scripts\python.exe" -Arguments @(
-    "-m", "pip", "install", "--upgrade", "pip", "setuptools", "wheel"
+if (Test-Path $BuildVenv) {
+    Remove-Item -Recurse -Force $BuildVenv
+}
+if ($PythonArgs.Count -gt 0) {
+    Invoke-NativeChecked -Command $PythonCommand -Arguments ($PythonArgs + @("-m", "venv", $BuildVenv))
+}
+else {
+    Invoke-NativeChecked -Command $PythonCommand -Arguments @("-m", "venv", $BuildVenv)
+}
+
+$BuildPython = Join-Path $BuildVenv "Scripts\python.exe"
+$BuildPyInstaller = Join-Path $BuildVenv "Scripts\pyinstaller.exe"
+Invoke-NativeChecked -Command $BuildPython -Arguments @(
+    "-m", "pip", "install", "--require-hashes", "--only-binary=:all:", "-r", $BuildLock
 )
-Invoke-NativeChecked -Command ".\.venv\Scripts\python.exe" -Arguments @(
-    "-m", "pip", "install", "--no-build-isolation", "-e", ".[windows-build,ner]"
+Invoke-NativeChecked -Command $BuildPython -Arguments @(
+    "-m", "pip", "install", "--no-index", "--no-deps", "--no-build-isolation", "-e", "."
 )
-& .\.venv\Scripts\python.exe -c "import it_core_news_sm" 2>$null
-if ($LASTEXITCODE -ne 0) {
-    Invoke-NativeChecked -Command ".\.venv\Scripts\python.exe" -Arguments @(
-        "-m", "spacy", "download", "it_core_news_sm"
-    )
-}
+Invoke-NativeChecked -Command $BuildPython -Arguments @("-m", "pip", "check")
 
-$AppVersion = (& .\.venv\Scripts\python.exe -c "from privacy_guardian import __version__; print(__version__)").Trim()
+$AppVersion = (& $BuildPython -c "from privacy_guardian import __version__; print(__version__)").Trim()
 if ($AppVersion -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
     throw "Versione OMISSIS non valida: $AppVersion"
 }
@@ -139,11 +136,11 @@ if (Test-Path "dist") {
     Remove-Item -Recurse -Force "dist"
 }
 
-Invoke-NativeChecked -Command ".\.venv\Scripts\python.exe" -Arguments @(
+Invoke-NativeChecked -Command $BuildPython -Arguments @(
     "scripts\create_app_icon.py"
 )
 
-& .\.venv\Scripts\pyinstaller.exe `
+& $BuildPyInstaller `
     --name "OMISSIS" `
     --windowed `
     --clean `

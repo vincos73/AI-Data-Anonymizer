@@ -6,54 +6,98 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   unittest:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-15, windows-2022]
         python-version: ["3.10", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[web]"
+          python -m pip install -e ".[web]"
       - name: Test
         run: python -m unittest discover -s tests -v
+
+  corpus:
+    name: Corpus italiano con NER Small e OCR
+    runs-on: ubuntu-24.04
+    env:
+      OMISSIS_NER: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12.13"
+          cache: pip
+          cache-dependency-path: requirements-build.lock
+      - name: Prepara il motore e i dizionari OCR
+        id: install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-ita tesseract-ocr-eng
+          python -m pip install --require-hashes --only-binary=:all: -r requirements-build.lock
+          python -m pip install --no-index --no-deps --no-build-isolation -e .
+          python -m pip check
+      - name: Verifica il corpus multisettore
+        run: |
+          python scripts/evaluate_multisector_corpus.py --strict --ner-model it_core_news_sm --output-dir "$RUNNER_TEMP/corpus"
+      - name: Riapri e verifica gli export Word del corpus
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python -m unittest tests.test_docx_corpus_exports -v
+      - name: Conserva i report del corpus
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: corpus-ner-small
+          path: ${{ runner.temp }}/corpus/
+          if-no-files-found: error
 
   desktop:
     name: desktop-${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-15, windows-2022]
     env:
       QT_QPA_PLATFORM: offscreen
       OMISSIS_SYNC_JOBS: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          python-version: "3.12"
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13.17"
       - name: Install desktop
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[desktop,web]"
+          python -m pip install -e ".[desktop,web]"
       - name: Test desktop
         run: python -m unittest tests.test_desktop_ui -v
 
   windows-package:
     name: package-windows-installer
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          python-version: "3.12"
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        id: python
+        with:
+          python-version: "3.13.17"
       - name: Installa Inno Setup verificato
         shell: pwsh
         run: |
@@ -62,7 +106,9 @@ jobs:
           $innoDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Costruisci installer e ZIP portatile
         shell: pwsh
-        run: .\scripts\build_windows_app.ps1
+        env:
+          BUILD_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: .\scripts\build_windows_app.ps1 -PythonPath $env:BUILD_PYTHON
       - name: Verifica installazione silenziosa
         shell: pwsh
         run: |
@@ -80,9 +126,11 @@ jobs:
           }
 
   docker:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Build Docker image
         run: docker build -t ai-data-anonymizer:test .
       - name: Smoke test Docker image

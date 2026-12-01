@@ -6,7 +6,7 @@ The main product is the desktop app: install it, open a document, anonymize it l
 
 The web app exists only as an advanced option for developers, local demos, or self-hosted deployments on infrastructure you control.
 
-Current version: **v0.6.22**.
+Current version: **v0.6.23**.
 
 ## Download the Desktop App
 
@@ -68,7 +68,7 @@ It is not a legal compliance product and it does not guarantee perfect anonymiza
 | Format | Support |
 | --- | --- |
 | `.txt`, `.md`, `.csv` | Reads and saves anonymized text files |
-| `.docx` | Reads and saves anonymized Word documents, preserving formatting where possible |
+| `.docx` | Reads and saves anonymized Word documents while preserving styles and tables; export is blocked when images or embedded content cannot be inspected safely |
 | `.pdf` | Extracts text for analysis and saves a rasterized redacted PDF; mixed text/image pages can use local Tesseract OCR when available. |
 | `.doc` | Supported on macOS only; converted to `.docx` before anonymization |
 
@@ -82,13 +82,13 @@ See the Italian [security and privacy page](SICUREZZA.md) for the full operation
 
 The desktop app keeps a local activity log available from **Strumenti > Registro attività**. It stores metadata only: timestamp, operation, mode, category counts, file extension, file size, and SHA-256 hashes when files are available. It does not store original text, anonymized text, detected values, previews, or full file paths. The same dialog can disable logging, set its retention limit, or clear it.
 
-The reversible mode creates a password-encrypted local `.omissis-map` file. It contains the sensitive correspondence between numbered placeholders and original values, so it should be kept private and never uploaded to external AI or cloud services. Results, maps, and local settings use atomic replacement; sensitive local files are owner-only on supported systems.
+The reversible mode creates a password-encrypted local `.omissis-map` file. New maps require a passphrase of at least 12 characters; legacy maps created with shorter passphrases remain readable. It contains the sensitive correspondence between numbered placeholders and original values, so it should be kept private and never uploaded to external AI or cloud services. Results, maps, and local settings use atomic replacement; sensitive local files are owner-only on supported systems.
 
 The web app is not required for normal desktop use. If you run it locally on `127.0.0.1`, it stays on your computer as a browser interface. If you publish it on a server, text submitted to the web app is sent to that server. For sensitive documents, run it only on infrastructure you control and use HTTPS.
 
-Scanned or image-only PDFs require OCR. OMISSIS can use **local Tesseract OCR** when it is installed on the computer; it does not call external OCR services. If Tesseract is unavailable or does not find reliable text, the app rejects the PDF so users do not mistake an unread file for a safely anonymized one. Redacted PDFs are rebuilt as page images with permanent blackouts: this avoids leaving original text under visual overlays, but the final PDF text is not copyable or searchable.
+Scanned or image-only PDFs require OCR. Annotations, forms, images, and vector content without reliable text coordinates also require local OCR. OMISSIS can use **local Tesseract OCR** when it is installed on the computer; it does not call external OCR services. If Tesseract is unavailable or does not find reliable text, the app rejects the PDF so users do not mistake an unread file for a safely anonymized one. Redacted PDFs are rebuilt as page images with permanent blackouts: this avoids leaving original text under visual overlays, but the final PDF text is not copyable or searchable. OCR is fallible, so visually review every page before sharing it.
 
-For `.docx` files, the app anonymizes visible document text and also sanitizes common hidden Office content such as metadata, comments, text boxes, footnotes, endnotes, and selected revision text.
+For `.docx` files, the app anonymizes visible document text, sanitizes common hidden Office content, and removes custom XML and thumbnails. If the package contains images, attachments, external relationships, unknown parts, or embedded objects that cannot be inspected safely, protected export is blocked; remove them or convert the document to PDF first.
 
 ## Desktop App
 
@@ -211,8 +211,10 @@ Run with Docker:
 
 ```bash
 docker build -t ai-data-anonymizer .
-docker run --rm -p 8080:8080 ai-data-anonymizer
+docker run --rm -p 127.0.0.1:8080:8080 ai-data-anonymizer
 ```
+
+The loopback binding is the safe default. Network exposure still requires an authenticated HTTPS reverse proxy and an explicit `OMISSIS_WEB_ALLOWED_HOSTS` allowlist.
 
 Recommended production setup:
 
