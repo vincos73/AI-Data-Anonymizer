@@ -1,3 +1,5 @@
+param([string]$PythonPath = "")
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
@@ -62,7 +64,14 @@ Poi rilancia:
 $PythonCommand = $null
 $PythonArgs = @()
 
-if (Get-Command py -ErrorAction SilentlyContinue) {
+if ($PythonPath) {
+    if (-not (Test-Path -LiteralPath $PythonPath -PathType Leaf) -or
+        -not (Test-CompatiblePython -Command $PythonPath)) {
+        throw "L'interprete Python specificato non è valido o non è compatibile: $PythonPath"
+    }
+    $PythonCommand = $PythonPath
+}
+elseif (Get-Command py -ErrorAction SilentlyContinue) {
     foreach ($minor in @("12", "13", "11", "10")) {
         if (Test-CompatiblePython -Command "py" -Arguments @("-3.$minor")) {
             $PythonCommand = "py"
