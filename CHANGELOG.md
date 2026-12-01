@@ -4,6 +4,11 @@ Tutte le modifiche rilevanti a questo progetto sono documentate in questo file.
 
 ## [In sviluppo]
 
+### Corretto
+
+- La copia Word applica le selezioni dell’anteprima al testo nelle posizioni originali, anche nei moduli con più campi nello stesso paragrafo e nelle tabelle. Il collaudo riapre tutti i DOCX del corpus e verifica sia i dati da oscurare sia le frasi da conservare.
+- Il modello italiano Small ora conserva gli identificativi riconosciuti dalle regole quando le sue previsioni si sovrappongono. Nei casi di collaudo protegge il numero di fascicolo per intero e distingue i nomi delle persone dalle etichette dei campi adiacenti.
+
 ### Sicurezza
 - Limitati dimensione, espansione, pagine, pixel, output e durata dei parser documentali; gli helper OCR e conversione vengono interrotti se superano tempo o output consentiti.
 - L'export DOCX ora opera fail-closed: rimuove custom XML, thumbnail e metadati ZIP, blocca media, embedding, relazioni esterne e parti non riconosciute, e rifiuta XML malformato.

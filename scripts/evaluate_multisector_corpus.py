@@ -8,10 +8,12 @@ import json
 import re
 from collections import Counter
 from datetime import datetime, timezone
+from importlib.metadata import version
 from pathlib import Path
 
 from privacy_guardian import __version__
 from privacy_guardian.document_service import load_document
+from privacy_guardian.ner_recognizer import NER_MODELS
 from privacy_guardian.privacy_engine import PrivacyEngine
 
 
@@ -57,13 +59,24 @@ def expected_value_status(text: str, findings: list[object], value: str, entity_
     return "detected" if correctly_typed else "wrong_type_or_span"
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--strict", action="store_true", help="Esce con codice 1 se trova perdite o falsi positivi sui controlli.")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--strict", action="store_true",
+        help="Segnala come errore ogni scostamento dal manifest, inclusi i valori non estratti.",
+    )
+    parser.add_argument(
+        "--ner-model", choices=NER_MODELS,
+        help="Richiede il modello locale indicato. Se omesso usa la selezione dell'app.",
+    )
+    parser.add_argument("--output-dir", type=Path, default=CORPUS_DIR, help="Cartella dei report JSON e Markdown.")
+    args = parser.parse_args(argv)
 
     manifest = json.loads((CORPUS_DIR / "manifest.json").read_text(encoding="utf-8"))
-    engine = PrivacyEngine()
+    try:
+        engine = PrivacyEngine(ner_model=args.ner_model)
+    except RuntimeError as exc:
+        parser.exit(1, f"{exc}\n")
     results: list[dict[str, object]] = []
     totals = Counter()
 
@@ -100,16 +113,20 @@ def main() -> int:
             "must_remain": remain_results,
         })
 
+    model_version = version(args.ner_model) if args.ner_model else None
+    model_selection = f"{args.ner_model} {model_version}" if args.ner_model else "automatica"
     output = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "omissis_version": __version__,
         "ner_active": engine.ner_active,
+        "ner_model_requested": args.ner_model,
+        "ner_model_version": model_version,
         "mode": "maximum",
         "summary": dict(totals),
         "cases": results,
     }
-    removable_total = totals["detected"] + totals["wrong_type_or_span"] + totals["leaked"]
-    control_total = totals["preserved"] + totals["false_positive"]
+    removable_total = sum(len(case["expected_remove"]) for case in manifest["cases"])
+    control_total = sum(len(case["must_remain"]) for case in manifest["cases"])
     removal_rate = (
         100.0 * (totals["detected"] + totals["wrong_type_or_span"]) / removable_total
         if removable_total else 0.0
@@ -120,8 +137,9 @@ def main() -> int:
         "preservation_rate_percent": round(preservation_rate, 2),
     }
     stem = f"baseline_v{__version__.replace('.', '_')}"
-    json_path = CORPUS_DIR / f"{stem}.json"
-    md_path = CORPUS_DIR / f"{stem}.md"
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    json_path = args.output_dir / f"{stem}.json"
+    md_path = args.output_dir / f"{stem}.md"
     json_path.write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     issue_rows = []
@@ -144,6 +162,7 @@ def main() -> int:
         "",
         f"- Modalità: Massima protezione",
         f"- NER locale attivo: {'sì' if engine.ner_active else 'no'}",
+        f"- Selezione del modello: {model_selection}",
         f"- Casi analizzati: {len(results)}",
         f"- Valori sensibili rilevati e rimossi: {totals['detected']}",
         f"- Valori presenti ma rimasti nell'output: {totals['leaked']}",
@@ -151,8 +170,8 @@ def main() -> int:
         f"- Valori non estratti dal documento/OCR: {totals['not_extracted']}",
         f"- Controlli innocui preservati: {totals['preserved']}",
         f"- Possibili falsi positivi sui controlli: {totals['false_positive']}",
-        f"- Tasso di rimozione verificabile: {removal_rate:.1f}%",
-        f"- Tasso di preservazione dei controlli: {preservation_rate:.1f}%",
+        f"- Rimozione verificata sui valori attesi: {removal_rate:.1f}%",
+        f"- Preservazione verificata sui controlli attesi: {preservation_rate:.1f}%",
         "",
         "## Anomalie da esaminare",
         "",
@@ -173,8 +192,7 @@ def main() -> int:
     print(json.dumps(output["summary"], ensure_ascii=False, sort_keys=True))
     print(md_path)
 
-    failures = totals["leaked"] + totals["wrong_type_or_span"] + totals["false_positive"]
-    return 1 if args.strict and failures else 0
+    return 1 if args.strict and issue_rows else 0
 
 
 if __name__ == "__main__":

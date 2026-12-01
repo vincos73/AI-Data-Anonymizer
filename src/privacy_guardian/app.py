@@ -3260,6 +3260,9 @@ class MainWindow(QMainWindow):
         if not (0 <= start < end <= len(source_text)):
             self.statusBar().showMessage("La selezione non è più valida: seleziona di nuovo il testo.", 5000)
             return
+        if not self._preview_findings([Finding(entity_type, start, end, 1.0, "manual")]):
+            self.statusBar().showMessage("Seleziona il testo da proteggere all’interno del documento Word.", 5000)
+            return
         value = source_text[start:end]
         # Espandi la selezione a ogni variante di maiuscole/minuscole del valore:
         # "STELLANTIS", "Stellantis" e "stellantis" sono lo stesso dato scelto
@@ -3371,10 +3374,10 @@ class MainWindow(QMainWindow):
         for row, finding in ordered_findings:
             if finding.start < source_cursor:
                 continue
-            accepted_findings.append((row, finding))
+            accepted_findings.extend((row, part) for part in self._preview_findings([finding]))
             source_cursor = finding.end
         mode = self._selected_mode()
-        reversible_anonymizer = ReversibleAnonymizer() if mode == "reversible" else None
+        reversible_anonymizer = ReversibleAnonymizer(self.loaded_reversible_entries) if mode == "reversible" else None
         if reversible_anonymizer is not None:
             reversible_anonymizer.reserve_placeholders(source_text)
 
@@ -3399,7 +3402,7 @@ class MainWindow(QMainWindow):
                     finding.entity_type,
                     mode,
                 )
-            replacement_start = output_cursor
+            replacement_start = preview_spans[row][0] if row in preview_spans else output_cursor
             chunks.append(replacement)
             output_cursor += len(replacement)
             preview_spans[row] = (replacement_start, output_cursor)
@@ -3439,6 +3442,11 @@ class MainWindow(QMainWindow):
 
     def _checked_findings(self) -> list[Finding]:
         return [finding for row, finding in enumerate(self.findings) if self._is_row_checked(row)]
+
+    def _preview_findings(self, findings: list[Finding]) -> list[Finding]:
+        if self.loaded_document is not None and not self.document_text_dirty:
+            return self.loaded_document.output_findings(findings)
+        return findings
 
     def _findings_ready_for_filtering(self) -> bool:
         return (
@@ -4476,11 +4484,14 @@ class MainWindow(QMainWindow):
             if self._analysis_preview_active:
                 self._set_output_text("")
             return
-        preview_text = self.engine.anonymize(
-            source_text,
-            self._checked_findings(),
-            self._selected_mode(),
-        )
+        findings = self._preview_findings(self._checked_findings())
+        mode = self._selected_mode()
+        if mode == "reversible":
+            preview_text = self.engine.anonymize_reversible(
+                source_text, findings, entries=self.loaded_reversible_entries,
+            ).text
+        else:
+            preview_text = self.engine.anonymize(source_text, findings, mode)
         self._set_analysis_preview(preview_text)
 
     def _set_restored_comparison_source(self, text: str) -> None:

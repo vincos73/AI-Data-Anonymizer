@@ -66,9 +66,12 @@ _NER_LOCATION_EXACT_REJECTIONS = frozenset(
     {
         "collegio",
         "euro",
+        "immobile sito",
         "parte venditrice",
         "provincia",
         "province",
+        "referto di laboratorio",
+        "sede di lavoro",
     }
 )
 _LEGAL_NER_FALSE_POSITIVE = re.compile(

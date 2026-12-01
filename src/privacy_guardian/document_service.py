@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, field, replace
 from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Callable, Iterable
@@ -101,6 +102,7 @@ ALLOWED_DOCX_XML_NAMESPACES = frozenset(
     }
 )
 TEXT_NODE_NAMES = {"t", "delText", "instrText"}
+WORD_RUN_CHARACTERS = {"br": "\n", "cr": "\n", "tab": "\t", "noBreakHyphen": "‑", "softHyphen": "\u00ad"}
 LOWER_TEXT_NODE_NAMES = frozenset(name.casefold() for name in TEXT_NODE_NAMES)
 PERSONAL_ATTRIBUTE_NAMES = {"author", "initials", "lastModifiedBy"}
 PDF_PATH_PAINT_OPERATORS = frozenset({b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*"})
@@ -231,6 +233,12 @@ class LoadedDocument:
     text: str
     extension: str
     ocr_pages: tuple[int, ...] = ()
+    _word_review: _DocxReviewText | None = field(default=None, repr=False, compare=False)
+
+    def output_findings(self, findings: list[Finding]) -> list[Finding]:
+        if self._word_review is None:
+            return findings
+        return self._word_review.writable_findings(findings)
 
 
 @dataclass(frozen=True)
@@ -308,6 +316,7 @@ def load_document(
     document_path = Path(path)
     extension = document_path.suffix.lower()
     ocr_pages: tuple[int, ...] = ()
+    word_review = None
     _check_cancelled(cancel_check)
     _report_progress(progress_callback, 5, "Apertura del documento")
 
@@ -330,7 +339,8 @@ def load_document(
         text = _read_legacy_doc(document_path)
     elif extension == ".docx":
         _validate_docx_archive(document_path)
-        text = _read_docx(document_path)
+        word_review = _read_docx(document_path)
+        text = word_review.text
     else:
         pdf_text = _read_pdf(
             document_path,
@@ -345,7 +355,7 @@ def load_document(
 
     _check_cancelled(cancel_check)
     _report_progress(progress_callback, 100, "Documento pronto")
-    return LoadedDocument(path=document_path, text=text, extension=extension, ocr_pages=ocr_pages)
+    return LoadedDocument(path=document_path, text=text, extension=extension, ocr_pages=ocr_pages, _word_review=word_review)
 
 
 def normalize_pdf_text_for_llm(text: str) -> str:
@@ -389,16 +399,25 @@ def anonymize_loaded_document(
             "Per questo formato usa Massima protezione oppure incolla il testo nell’app."
         )
 
-    # Il filtro posizionale dei findings pre-calcolati è affidabile solo qui (testo estratto):
-    # .docx e .pdf ri-analizzano internamente il testo per parte (nodi XML o pagine), dove
-    # l'esclusione avviene per valore esatto tramite excluded_values, in modo fail-closed:
-    # un valore che non corrisponde esattamente resta comunque anonimizzato. Le selezioni
-    # manuali (extra_values) seguono la stessa logica per valore, in senso opposto: vengono
-    # aggiunte come finding in tutte le varianti di maiuscole/minuscole presenti nella parte.
     findings = findings if findings is not None else engine.analyze(document.text, mode)
     _check_cancelled(cancel_check)
     _report_progress(progress_callback, 25, "Dati sensibili analizzati")
     findings = _filter_excluded_findings(document.text, findings, excluded_values)
+    word_package = None
+    if document.extension == ".docx":
+        with document.path.open("rb") as source:
+            word_package = source.read(MAX_DOCUMENT_INPUT_BYTES + 1)
+        if len(word_package) > MAX_DOCUMENT_INPUT_BYTES:
+            raise DocumentLimitError("Il documento supera il limite di dimensione consentito.")
+        _validate_docx_archive(word_package)
+        with zipfile.ZipFile(BytesIO(word_package)) as archive:
+            word_review = _docx_review_text(archive)
+        if word_review.text != document.text or (
+            document._word_review is not None and word_review != document._word_review
+        ):
+            raise ValueError("Il testo del documento Word è cambiato. Ricaricalo e rivedi i dati.")
+        findings = add_extra_value_findings(document.text, findings, extra_values)
+        findings = word_review.writable_findings(findings, reject_empty=True)
     reversible_session = ReversibleAnonymizer(reversible_entries) if mode == "reversible" else None
     anonymized_text = (
         reversible_session.anonymize(document.text, findings)
@@ -418,12 +437,14 @@ def anonymize_loaded_document(
             excluded_values=excluded_values,
             extra_values=extra_values,
         )
-    elif document.extension == ".docx":
+    elif word_package is not None:
         _report_progress(progress_callback, 45, "Anonimizzazione del documento Word")
-        data = _anonymize_docx(
-            document.path,
+        replacements = _docx_replacements(document.text, findings, engine, mode, reversible_session)
+        data = _sanitize_docx_package(
+            word_package,
             engine,
             mode,
+            reviewed_parts=word_review.part_replacements(replacements),
             reversible_session=reversible_session,
             excluded_values=excluded_values,
             extra_values=extra_values,
@@ -561,38 +582,94 @@ def _output_extension(extension: str) -> str:
     return ".txt"
 
 
-def _read_docx(path: Path) -> str:
+@dataclass(frozen=True)
+class _DocxReviewText:
+    text: str
+    part_ranges: dict[str, tuple[int, int]]
+    structural_breaks: list[int]
+
+    def writable_findings(self, findings: list[Finding], *, reject_empty: bool = False) -> list[Finding]:
+        """Leave physical paragraph and part boundaries in place, including during restore."""
+        result = []
+        for finding in findings:
+            start = finding.start
+            first = bisect_left(self.structural_breaks, start)
+            last = bisect_left(self.structural_breaks, finding.end)
+            if first == last:
+                result.append(finding)
+                continue
+            fragments = []
+            for boundary in self.structural_breaks[first:last]:
+                if start < boundary:
+                    fragments.append(replace(finding, start=start, end=boundary))
+                start = boundary + 1
+            if start < finding.end:
+                fragments.append(replace(finding, start=start))
+            if not fragments and reject_empty and finding.source == "manual":
+                raise ValueError(
+                    "La selezione comprende solo separatori del documento Word. Seleziona il testo da proteggere."
+                )
+            result.extend(fragments)
+        return result
+
+    def part_replacements(self, replacements: list[tuple[int, int, str]]) -> dict[str, list[tuple[int, int, str]]]:
+        result = {}
+        for name, (offset, end) in self.part_ranges.items():
+            first = bisect_right(replacements, offset, key=lambda item: item[1])
+            local = []
+            for index in range(first, len(replacements)):
+                start, stop, replacement = replacements[index]
+                if start >= end:
+                    break
+                local.append((start - offset, stop - offset, replacement))
+            result[name] = local
+        return result
+
+
+def _read_docx(path: Path) -> _DocxReviewText:
     from docx import Document
 
-    _validate_docx_archive(path)
     try:
-        document = Document(path)
+        # Validate the Office package and its relationships before reading its stories.
+        Document(path)
+        with zipfile.ZipFile(path) as archive:
+            return _docx_review_text(archive)
+    except DocumentLimitError:
+        raise
     except Exception as exc:
         raise ValueError("Il documento Word è danneggiato o contiene XML non valido.") from exc
-    parts: list[str] = []
-    parts.extend(paragraph.text for paragraph in _iter_docx_paragraphs(document) if paragraph.text)
-
-    return "\n".join(parts)
 
 
-def _anonymize_docx(
-    path: Path,
-    engine: PrivacyEngine,
-    mode: AnonymizationMode,
-    *,
-    reversible_session: ReversibleAnonymizer | None = None,
-    excluded_values: frozenset[tuple[str, str]] | None = None,
-    extra_values: frozenset[tuple[str, str]] | None = None,
-) -> bytes:
-    _validate_docx_archive(path)
-    return _sanitize_docx_package(
-        path.read_bytes(),
-        engine,
-        mode,
-        reversible_session=reversible_session,
-        excluded_values=excluded_values,
-        extra_values=extra_values,
+def _docx_review_text(archive: zipfile.ZipFile) -> _DocxReviewText:
+    """Read the document body first, followed by each header, footer and notes part once."""
+    names = sorted(
+        (name for name in archive.namelist() if _is_docx_review_part(name)),
+        key=lambda name: (name.lower() != "word/document.xml", name),
     )
+    parts = []
+    ranges = {}
+    breaks = []
+    offset = 0
+    for name in names:
+        root = ET.fromstring(archive.read(name))
+        text, spans = _docx_text_layout(root)
+        if not text:
+            continue
+        if parts:
+            breaks.extend((offset, offset + 1))
+            offset += 2
+        end = offset + len(text)
+        if end > MAX_EXTRACTED_TEXT_LENGTH:
+            raise DocumentLimitError("Il documento supera il limite di testo consentito.")
+        ranges[name] = (offset, end)
+        cursor = offset
+        for start, stop, _ in spans:
+            breaks.extend(range(cursor, offset + start))
+            cursor = offset + stop
+        breaks.extend(range(cursor, end))
+        parts.append(text)
+        offset = end
+    return _DocxReviewText("\n\n".join(parts), ranges, breaks)
 
 
 def _read_legacy_doc(path: Path) -> str:
@@ -616,8 +693,8 @@ def _anonymize_legacy_doc(
         _run_textutil("-convert", "docx", "-output", str(converted_path), str(path))
         if not converted_path.exists() or converted_path.stat().st_size > MAX_DOCX_OUTPUT_BYTES:
             raise DocumentLimitError("Il documento convertito supera il limite di dimensione consentito.")
-        return _anonymize_docx(
-            converted_path,
+        return _sanitize_docx_package(
+            converted_path.read_bytes(),
             engine,
             mode,
             reversible_session=reversible_session,
@@ -875,27 +952,6 @@ def _run_bounded_subprocess(
     return result
 
 
-def _iter_docx_paragraphs(document):
-    yield from document.paragraphs
-    for table in document.tables:
-        yield from _iter_table_paragraphs(table)
-    for section in document.sections:
-        yield from section.header.paragraphs
-        yield from section.footer.paragraphs
-        for table in section.header.tables:
-            yield from _iter_table_paragraphs(table)
-        for table in section.footer.tables:
-            yield from _iter_table_paragraphs(table)
-
-
-def _iter_table_paragraphs(table):
-    for row in table.rows:
-        for cell in row.cells:
-            yield from cell.paragraphs
-            for nested_table in cell.tables:
-                yield from _iter_table_paragraphs(nested_table)
-
-
 def _validate_docx_archive(path_or_data: Path | bytes) -> None:
     """Reject DOCX packages whose expanded structure exceeds conservative budgets."""
     source = BytesIO(path_or_data) if isinstance(path_or_data, bytes) else path_or_data
@@ -961,6 +1017,7 @@ def _sanitize_docx_package(
     engine: PrivacyEngine,
     mode: AnonymizationMode,
     *,
+    reviewed_parts: dict[str, list[tuple[int, int, str]]] | None = None,
     reversible_session: ReversibleAnonymizer | None = None,
     excluded_values: frozenset[tuple[str, str]] | None = None,
     extra_values: frozenset[tuple[str, str]] | None = None,
@@ -985,6 +1042,7 @@ def _sanitize_docx_package(
                 engine,
                 mode,
                 skipped_parts=skipped_parts,
+                reviewed_replacements=reviewed_parts.get(item.filename) if reviewed_parts is not None else None,
                 reversible_session=reversible_session,
                 excluded_values=excluded_values,
                 extra_values=extra_values,
@@ -1003,6 +1061,7 @@ def _sanitize_docx_part(
     mode: AnonymizationMode,
     *,
     skipped_parts: frozenset[str] = frozenset(),
+    reviewed_replacements: list[tuple[int, int, str]] | None = None,
     reversible_session: ReversibleAnonymizer | None = None,
     excluded_values: frozenset[tuple[str, str]] | None = None,
     extra_values: frozenset[tuple[str, str]] | None = None,
@@ -1024,7 +1083,7 @@ def _sanitize_docx_part(
             data,
             engine,
             mode,
-            use_table_context=_is_docx_primary_story_part(name),
+            reviewed_replacements=reviewed_replacements,
             reversible_session=reversible_session,
             excluded_values=excluded_values,
             extra_values=extra_values,
@@ -1091,9 +1150,9 @@ def _is_docx_text_part(name: str) -> bool:
     )
 
 
-def _is_docx_primary_story_part(name: str) -> bool:
+def _is_docx_review_part(name: str) -> bool:
     normalized = name.replace("\\", "/").lower()
-    return normalized == "word/document.xml" or bool(
+    return normalized in {"word/document.xml", "word/footnotes.xml", "word/endnotes.xml"} or bool(
         re.fullmatch(r"word/(?:header|footer)\d+\.xml", normalized)
     )
 
@@ -1307,7 +1366,7 @@ def _anonymize_ooxml_text(
     engine: PrivacyEngine,
     mode: AnonymizationMode,
     *,
-    use_table_context: bool,
+    reviewed_replacements: list[tuple[int, int, str]] | None,
     reversible_session: ReversibleAnonymizer | None,
     excluded_values: frozenset[tuple[str, str]] | None = None,
     extra_values: frozenset[tuple[str, str]] | None = None,
@@ -1320,32 +1379,18 @@ def _anonymize_ooxml_text(
     _validate_docx_xml_namespaces(root)
     _strip_personal_ooxml_attributes(root)
     _reject_sensitive_ooxml_residue(root, engine, context="testuale")
-    processed_nodes: set[int] = set()
 
-    if use_table_context:
-        for table_row in _iter_elements_by_local_name(root, "tr"):
-            nodes = list(_iter_text_nodes(table_row))
-            _anonymize_text_nodes(
-                nodes,
-                engine,
-                mode,
-                reversible_session=reversible_session,
-                excluded_values=excluded_values,
-                extra_values=extra_values,
-            )
-            processed_nodes.update(id(node) for node in nodes)
-
-    for container in _iter_text_containers(root):
-        nodes = [node for node in _iter_text_nodes(container) if id(node) not in processed_nodes]
-        _anonymize_text_nodes(
-            nodes,
-            engine,
-            mode,
-            reversible_session=reversible_session,
-            excluded_values=excluded_values,
-            extra_values=extra_values,
-        )
-        processed_nodes.update(id(node) for node in nodes)
+    for hidden in (False, True):
+        text, spans = _docx_text_layout(root, hidden=hidden)
+        if not text:
+            continue
+        replacements = None if hidden else reviewed_replacements
+        if replacements is None:
+            # Comments, revisions and field instructions still receive independent inspection.
+            findings = _filter_excluded_findings(text, engine.analyze(text, mode), excluded_values)
+            findings = add_extra_value_findings(text, findings, extra_values)
+            replacements = _docx_replacements(text, findings, engine, mode, reversible_session)
+        _apply_docx_replacements(text, spans, replacements)
 
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
@@ -1441,107 +1486,108 @@ def _strip_personal_ooxml_attributes(root: ET.Element) -> None:
                 element.attrib[attr_name] = ""
 
 
-def _iter_text_containers(root: ET.Element):
-    seen: set[int] = set()
-    for container in _iter_containers_below(root):
-        identity = id(container)
-        if identity not in seen:
-            seen.add(identity)
-            yield container
+def _docx_text_layout(
+    root: ET.Element, *, hidden: bool = False,
+) -> tuple[str, list[tuple[int, int, ET.Element]]]:
+    """Map a story's text offsets back to runs, without joining cells, paragraphs or breaks."""
+    pieces: list[str] = []
+    spans: list[tuple[int, int, ET.Element]] = []
+    cursor = 0
+    last_paragraph = None
+    saw_paragraph = False
+    stack = [(root, None, False, False)]
+    while stack:
+        node, paragraph, concealed, in_run = stack.pop()
+        name = _local_name(node.tag)
+        if name == "p":
+            paragraph = node
+            if not hidden and not concealed:
+                if saw_paragraph or pieces:
+                    pieces.append("\n")
+                    cursor += 1
+                saw_paragraph = True
+        if name in {"del", "moveFrom", "delText", "instrText"}:
+            concealed = True
+        if concealed == hidden:
+            value = ""
+            if name in TEXT_NODE_NAMES:
+                value = node.text or ""
+            elif in_run:
+                value = WORD_RUN_CHARACTERS.get(name, "")
+            if value:
+                if hidden and pieces and paragraph is not last_paragraph:
+                    pieces.append("\n")
+                    cursor += 1
+                pieces.append(value)
+                spans.append((cursor, cursor + len(value), node))
+                cursor += len(value)
+                if cursor > MAX_DOCX_HIDDEN_TEXT_LENGTH:
+                    raise DocumentLimitError("Una parte testuale del documento Word supera il limite consentito.")
+                last_paragraph = paragraph
+        for child in reversed(node):
+            stack.append((child, paragraph, concealed, name == "r"))
+    return "".join(pieces), spans
 
 
-def _iter_containers_below(root: ET.Element):
-    found_container = False
-    if _local_name(root.tag) in {"p", "comment", "footnote", "endnote"}:
-        found_container = True
-        yield root
-    for element in root.iter():
-        if element is not root and _local_name(element.tag) in {"p", "comment", "footnote", "endnote"}:
-            found_container = True
-            yield element
-    if not found_container and any(True for _ in _iter_text_nodes(root)):
-        yield root
-
-
-def _iter_text_nodes(container: ET.Element):
-    for element in container.iter():
-        if _local_name(element.tag) in TEXT_NODE_NAMES:
-            yield element
-
-
-def _iter_elements_by_local_name(root: ET.Element, local_name: str):
-    for element in root.iter():
-        if _local_name(element.tag) == local_name:
-            yield element
-
-
-def _anonymize_text_nodes(
-    nodes: list[ET.Element],
+def _docx_replacements(
+    text: str,
+    findings: list[Finding],
     engine: PrivacyEngine,
     mode: AnonymizationMode,
-    *,
-    reversible_session: ReversibleAnonymizer | None = None,
-    excluded_values: frozenset[tuple[str, str]] | None = None,
-    extra_values: frozenset[tuple[str, str]] | None = None,
-) -> None:
-    if not nodes:
-        return
-
-    text = "".join(node.text or "" for node in nodes)
-    if not text:
-        return
-
+    reversible_session: ReversibleAnonymizer | None,
+) -> list[tuple[int, int, str]]:
     if reversible_session:
         reversible_session.reserve_placeholders(text)
-
-    # Il filtro va applicato PRIMA di assegnare i segnaposti reversibili: un valore
-    # escluso non deve mai entrare nella mappa reversibile. Le selezioni manuali (extra_values)
-    # vanno invece aggiunte prima dei segnaposti, in modo da entrare correttamente nella mappa.
-    findings = _filter_excluded_findings(text, engine.analyze(text, mode), excluded_values)
-    findings = add_extra_value_findings(text, findings, extra_values)
-    if not findings:
-        return
-
-    replacements = []
-    for finding in findings:
-        value = text[finding.start : finding.end]
+    result = []
+    cursor = 0
+    for finding in sorted(findings, key=lambda item: item.start):
+        if finding.start < cursor:
+            continue
+        value = text[finding.start:finding.end]
         if reversible_session:
             replacement = reversible_session.placeholder_for(finding.entity_type, value)
         else:
             replacement = engine.anonymize(
-                value,
-                [Finding(finding.entity_type, 0, finding.end - finding.start, finding.score)],
-                mode,
+                value, [Finding(finding.entity_type, 0, len(value), finding.score)], mode,
             )
-        replacements.append((finding.start, finding.end, replacement))
-    replacements.sort(key=lambda replacement: replacement[0])
-    cursor = 0
-    replacement_index = 0
+        end = finding.end
+        if not reversible_session and replacement.endswith(".") and text[end:end + 1] == ".":
+            end += 1
+        result.append((finding.start, end, replacement))
+        cursor = end
+    return result
 
-    for node in nodes:
-        node_text = node.text or ""
-        node_start = cursor
-        node_end = node_start + len(node_text)
-        cursor = node_end
+
+def _apply_docx_replacements(
+    text: str,
+    spans: list[tuple[int, int, ET.Element]],
+    replacements: list[tuple[int, int, str]],
+) -> None:
+    index = 0
+    for node_start, node_end, node in spans:
+        while index < len(replacements) and replacements[index][1] <= node_start:
+            index += 1
+        if index == len(replacements):
+            break
+        if replacements[index][0] >= node_end:
+            continue
         pieces: list[str] = []
-        text_cursor = node_start
-
-        while replacement_index < len(replacements) and replacements[replacement_index][1] <= node_start:
-            replacement_index += 1
-        current_index = replacement_index
-        while current_index < len(replacements):
-            start, end, replacement = replacements[current_index]
-            if start >= node_end:
-                break
-            if start >= text_cursor:
-                pieces.append(text[text_cursor:start])
-            if node_start <= start < node_end:
-                pieces.append(replacement)
-            text_cursor = max(text_cursor, min(end, node_end))
-            current_index += 1
-
-        pieces.append(text[text_cursor:node_end])
+        cursor = node_start
+        current = index
+        while current < len(replacements) and replacements[current][0] < node_end:
+            start, end, replacement = replacements[current]
+            if start >= cursor:
+                pieces.extend((text[cursor:start], replacement))
+            cursor = min(end, node_end)
+            current += 1
+        pieces.append(text[cursor:node_end])
+        if _local_name(node.tag) not in TEXT_NODE_NAMES:
+            # A selected tab or soft break is consumed just like a character in a run.
+            node.tag = f"{{{OOXML_NAMESPACES['w']}}}t"
+            node.attrib.clear()
         node.text = "".join(pieces)
+        if node.text and (node.text[0].isspace() or node.text[-1].isspace()):
+            node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
 
 
 def _local_name(name: str) -> str:

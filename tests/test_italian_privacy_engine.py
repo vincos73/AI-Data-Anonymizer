@@ -875,6 +875,87 @@ class ItalianPrivacyEngineTest(unittest.TestCase):
         self.assertIn(("LOCATION", "New York", "ner_local"), values)
         self.assertEqual(engine.anonymize(text, findings, "maximum").count("<LOCALITA>"), 2)
 
+    def test_ner_does_not_displace_a_rule_with_a_conflicting_span(self) -> None:
+        from types import SimpleNamespace
+        from privacy_guardian.ner_recognizer import NerPersonRecognizer
+
+        cases = [
+            ("Fascicolo RG 4567/2026", "Fascicolo RG", "Fascicolo <PROTOCOLLO_PRATICA>"),
+            ("Dipendente\nAndrea Villa", "Dipendente\nAndrea Villa", "Dipendente\n<PERSONA>"),
+            ("Nadia Esposito\nNata a Salerno", "Nadia Esposito\nNata", "<PERSONA>\nNata a <LOCALITA>"),
+        ]
+        for text, prediction, expected in cases:
+            with self.subTest(text=text):
+                entity = SimpleNamespace(label_="LOC", text=prediction, start_char=text.index(prediction))
+                self.engine._ner = NerPersonRecognizer(lambda _: SimpleNamespace(ents=[entity]))
+                self.assertEqual(self.engine.anonymize(text, mode="maximum"), expected)
+
+    def test_ner_separates_form_labels_from_names_before_propagating_surnames(self) -> None:
+        from types import SimpleNamespace
+        from privacy_guardian.ner_recognizer import NerPersonRecognizer
+
+        cases = [
+            ("Cliente Rossi ha firmato.", "Cliente Rossi", "Cliente Rossi ha firmato."),
+            ("Cliente Wolfgang Keller ha firmato.", "Cliente Wolfgang Keller", "Cliente <PERSONA> ha firmato."),
+            ("Marco De Angelis\nEmail: a@example.com\nEmail: b@example.com",
+             "Marco De Angelis\nEmail", "<PERSONA>\nEmail: <EMAIL>\nEmail: <EMAIL>"),
+            ("Wolfgang\nKeller: presente.", "Wolfgang\nKeller", "<PERSONA>: presente."),
+        ]
+        for text, prediction, expected in cases:
+            with self.subTest(text=text):
+                entity = SimpleNamespace(label_="PER", text=prediction, start_char=text.index(prediction))
+                self.engine._ner = NerPersonRecognizer(lambda _: SimpleNamespace(ents=[entity]))
+                self.assertEqual(self.engine.anonymize(text, mode="maximum"), expected)
+
+    def test_ner_keeps_generic_form_labels_but_redacts_the_location_value(self) -> None:
+        from types import SimpleNamespace
+        from privacy_guardian.ner_recognizer import NerPersonRecognizer
+
+        for label in ("Referto di laboratorio", "Sede di lavoro", "Immobile sito"):
+            with self.subTest(label=label):
+                text = f"{label}: New York"
+                entities = [
+                    SimpleNamespace(label_="LOC", text=value, start_char=text.index(value))
+                    for value in (label, "New York")
+                ]
+                self.engine._ner = NerPersonRecognizer(lambda _: SimpleNamespace(ents=entities))
+                self.assertEqual(self.engine.anonymize(text, mode="maximum"), f"{label}: <LOCALITA>")
+
+    def test_ner_can_complete_a_partially_recognized_person_name(self) -> None:
+        from types import SimpleNamespace
+        from privacy_guardian.ner_recognizer import NerPersonRecognizer
+
+        text = "José María Álvarez conferma."
+        # A partial rule must not hide the first component recognized only by the model.
+        entity = SimpleNamespace(label_="PER", text="José María Álvarez", start_char=0)
+        self.engine._ner = NerPersonRecognizer(lambda _: SimpleNamespace(ents=[entity]))
+        start = text.index("María")
+        end = len(entity.text)
+        with patch.object(self.engine._recognizer, "analyze", return_value=[Finding("PERSON", start, end, 0.84)]):
+            self.assertEqual(self.engine.anonymize(text, mode="maximum"), "<PERSONA> conferma.")
+
+    def test_ner_recognizes_place_names_as_surnames_within_a_single_field(self) -> None:
+        from types import SimpleNamespace
+        from privacy_guardian.ner_recognizer import NerPersonRecognizer
+
+        for name in ("Kenneth Calabria", "Hélène Puglia"):
+            with self.subTest(name=name):
+                region = name.split()[-1]
+                text = f"Oggi {name} parteciperà alla riunione. La sede è in {region}."
+                entity = SimpleNamespace(label_="PER", text=name, start_char=text.index(name))
+                self.engine._ner = NerPersonRecognizer(lambda _: SimpleNamespace(ents=[entity]))
+                self.assertEqual(
+                    self.engine.anonymize(text, mode="maximum"),
+                    "Oggi <PERSONA> parteciperà alla riunione. La sede è in <LOCALITA>.",
+                )
+
+        for separator in ("\n", "\t"):
+            with self.subTest(separator=separator):
+                fields = f"Reparto{separator}Calabria"
+                entity = SimpleNamespace(label_="PER", text=fields, start_char=0)
+                self.engine._ner = NerPersonRecognizer(lambda _: SimpleNamespace(ents=[entity]))
+                self.assertEqual(self.engine.anonymize(fields, mode="maximum"), f"Reparto{separator}<LOCALITA>")
+
     def test_optional_local_ner_rejects_currency_and_contract_role_as_locations(self) -> None:
         from types import SimpleNamespace
 

@@ -1686,6 +1686,39 @@ class FindingsPanelIntegrationTests(unittest.TestCase):
         self.window._set_output_text("Risultato finale")
         self.assertEqual(self.window.output_text.extraSelections(), [])
 
+    def test_reversible_word_review_matches_saved_paragraphs_with_existing_mapping(self) -> None:
+        from docx import Document
+        from privacy_guardian.document_service import load_document
+        from privacy_guardian.reversible import restore_text
+
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / "originale.docx"
+            doc = Document()
+            for paragraph in ("prima alfa", "beta poi", "alfa resta leggibile."):
+                doc.add_paragraph(paragraph)
+            doc.save(source_path)
+            self.window._load_document_from_path(source_path)
+            self.window.mode_radios["reversible"].setChecked(True)
+            self.window.loaded_reversible_entries = (
+                ReversibleMapEntry("<ORGANIZZAZIONE_4>", "ORGANIZATION", "già registrata"),
+            )
+            self.window.analyze_text()
+            original = self.window.input_text.toPlainText()
+            value = "alfa\nbeta"
+            start = original.index(value)
+            self.window._apply_manual_finding(start, start + len(value), "ORGANIZATION")
+            preview = self.window.output_text.toPlainText()
+            self.assertIn("prima <ORGANIZZAZIONE_5>\n<ORGANIZZAZIONE_6> poi", preview)
+            self.assertIn("alfa resta leggibile.", preview)
+            self.assertTrue(self.window.output_text.extraSelections())
+
+            self.window.anonymize_text()
+            saved = Path(directory) / "protetto.docx"
+            saved.write_bytes(self.window.anonymized_document.data)
+            reopened = load_document(saved).text
+            self.assertEqual(reopened, preview)
+            self.assertEqual(restore_text(reopened, self.window.reversible_mapping), original)
+
     def test_filter_pill_reduces_visible_rows_without_touching_inclusion(self) -> None:
         text = "Mario Rossi, email mario.rossi@example.com, tel 333 1234567."
         findings = [
