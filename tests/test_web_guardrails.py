@@ -35,7 +35,16 @@ def asgi_request(
             headers.append((name.lower().encode(), value.encode()))
         headers.append((b"content-length", str(len(body)).encode()))
 
+        request_sent = False
+        response_complete = asyncio.Event()
+
         async def receive() -> dict[str, object]:
+            nonlocal request_sent
+            if request_sent:
+                # Keep the mock connection open until the entire response has been sent.
+                await response_complete.wait()
+                return {"type": "http.disconnect"}
+            request_sent = True
             return {"type": "http.request", "body": body, "more_body": False}
 
         async def send(message: dict[str, object]) -> None:
@@ -48,6 +57,8 @@ def asgi_request(
                 )
             elif message["type"] == "http.response.body":
                 response_body.extend(message.get("body", b""))
+                if not message.get("more_body", False):
+                    response_complete.set()
 
         scope = {
             "type": "http",
